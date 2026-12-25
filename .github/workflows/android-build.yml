@@ -1,0 +1,137 @@
+
+name: Android APK Build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/android-build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get source code
+        uses: actions/checkout@v4
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android components
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+
+      - name: Build Android libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$BIN/armv7a-linux-androideabi26-clang"
+
+          export CC_aarch64_linux_android="$BIN/aarch64-linux-android26-clang"
+          export CC_armv7_linux_androideabi="$BIN/armv7a-linux-androideabi26-clang"
+
+          export AR_aarch64_linux_android="$BIN/llvm-ar"
+          export AR_armv7_linux_androideabi="$BIN/llvm-ar"
+
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-Clink-arg=-Wl,-z,max-page-size=16384"
+
+          cargo build --release --lib \
+            --target aarch64-linux-android \
+            --target armv7-linux-androideabi \
+            --target-dir target/android
+
+      - name: Package Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="$ANDROID_HOME"
+          BT="$SDK/build-tools/36.0.0"
+          JAR="$SDK/platforms/android-36/android.jar"
+          O="target/apk"
+
+          mkdir -p "$O/classes"
+
+          "$BT/aapt2" compile --dir android/res -o "$O/res.zip"
+
+          "$BT/aapt2" link -I "$JAR" \
+            --manifest android/AndroidManifest.xml \
+            --java "$O/gen" \
+            -o "$O/base.apk" "$O/res.zip"
+
+          javac -Xlint:-options -nowarn --release 11 \
+            -cp "$JAR" \
+            -d "$O/classes" \
+            android/java/com/camviewer/app/*.java \
+            "$O"/gen/com/camviewer/app/R.java
+
+          java -cp "$BT/lib/d8.jar" \
+            com.android.tools.r8.D8 \
+            --release --min-api 26 \
+            --lib "$JAR" \
+            --output "$O" \
+            "$O"/classes/com/camviewer/app/*.class
+
+          python - "$O" <<'PY'
+          import sys, zipfile
+          o = sys.argv[1]
+          with zipfile.ZipFile(o + "/base.apk", "a") as z:
+              z.write(o + "/classes.dex", "classes.dex", zipfile.ZIP_DEFLATED)
+              for abi, target in (
+                  ("arm64-v8a", "aarch64-linux-android"),
+                  ("armeabi-v7a", "armv7-linux-androideabi")
+              ):
+                  z.write(
+                      f"target/android/{target}/release/libcamviewer.so",
+                      f"lib/{abi}/libcamviewer.so",
+                      zipfile.ZIP_STORED
+                  )
+          PY
+
+          "$BT/zipalign" -f -P 16 4 "$O/base.apk" "$O/aligned.apk"
+
+          rm -f android/signing.keystore android/signing.pass
+          python -c "import secrets; print(secrets.token_urlsafe(24), end='')" > android/signing.pass
+          chmod 600 android/signing.pass
+
+          keytool -genkeypair \
+            -keystore android/signing.keystore \
+            -storepass:file android/signing.pass \
+            -alias camviewer \
+            -keyalg RSA -keysize 3072 -validity 10000 \
+            -dname "CN=CamViewer"
+
+          java -jar "$BT/lib/apksigner.jar" sign \
+            --ks android/signing.keystore \
+            --ks-pass file:android/signing.pass \
+            --out "$O/CamViewer.apk" "$O/aligned.apk"
+
+          java -jar "$BT/lib/apksigner.jar" verify --verbose "$O/CamViewer.apk"
+          ls -lh "$O/CamViewer.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CamViewer-Android-APK
+          path: target/apk/CamViewer.apk
+          retention-days: 7
